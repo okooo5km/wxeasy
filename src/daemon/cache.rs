@@ -105,19 +105,52 @@ pub struct DbCache {
     /// 落盘时刻（去抖）。
     routes_dirty: std::sync::atomic::AtomicBool,
     routes_last_flush: std::sync::Mutex<Option<std::time::Instant>>,
+    /// 副本快照只读模式：开启时 `ConnParams::open` 先把 `.db` / `.db-wal` 克隆到
+    /// `{cache_dir}/snapshot/`，VFS 全程只读副本、不长期持有微信原文件句柄。
+    snapshot_mode: bool,
+    /// 记录各 `rel_key` 上次同步到 `{cache_dir}/snapshot/` 时的源文件新鲜度快照，
+    /// 避免安静冷分片重复克隆。
+    snapshot_tracker: Arc<std::sync::Mutex<HashMap<String, SourceSnapshot>>>,
 }
 
 impl DbCache {
+    #[allow(dead_code)]
     pub async fn new(db_dir: PathBuf, all_keys: HashMap<String, String>) -> Result<Self> {
-        Self::with_dirs(db_dir, config::cache_dir(), config::mtime_file(), all_keys).await
+        Self::new_with_snapshot(db_dir, all_keys, false).await
+    }
+
+    pub async fn new_with_snapshot(
+        db_dir: PathBuf,
+        all_keys: HashMap<String, String>,
+        snapshot_mode: bool,
+    ) -> Result<Self> {
+        Self::with_dirs_and_snapshot(
+            db_dir,
+            config::cache_dir(),
+            config::mtime_file(),
+            all_keys,
+            snapshot_mode,
+        )
+        .await
     }
 
     /// 注入 `cache_dir` / `mtime_file`（测试用 + 生产 `new()` 复用）
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn with_dirs(
         db_dir: PathBuf,
         cache_dir: PathBuf,
         mtime_file: PathBuf,
         all_keys: HashMap<String, String>,
+    ) -> Result<Self> {
+        Self::with_dirs_and_snapshot(db_dir, cache_dir, mtime_file, all_keys, false).await
+    }
+
+    pub(crate) async fn with_dirs_and_snapshot(
+        db_dir: PathBuf,
+        cache_dir: PathBuf,
+        mtime_file: PathBuf,
+        all_keys: HashMap<String, String>,
+        snapshot_mode: bool,
     ) -> Result<Self> {
         tokio::fs::create_dir_all(&cache_dir).await?;
 
@@ -132,6 +165,8 @@ impl DbCache {
             route_generation: AtomicU64::new(0),
             routes_dirty: std::sync::atomic::AtomicBool::new(false),
             routes_last_flush: std::sync::Mutex::new(None),
+            snapshot_mode,
+            snapshot_tracker: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };
 
         cache.load_persistent().await;
@@ -451,6 +486,7 @@ impl DbCache {
         rel_key: &str,
     ) -> Result<(rusqlite::Connection, Arc<std::sync::Mutex<vfs::ReadStats>>)> {
         let params = self.resolve_conn_params(rel_key)?;
+        params.ensure_snapshot_ready()?;
         vfs::open_conn_with_stats(
             &params.enc_db_path,
             params.key,
@@ -488,18 +524,26 @@ impl DbCache {
         let key =
             hex_to_32bytes(enc_key_hex).with_context(|| format!("密钥格式错误: {}", rel_key))?;
 
-        let enc_db_path = self
-            .db_dir
-            .join(rel_key.replace(['\\', '/'], std::path::MAIN_SEPARATOR_STR));
-        if !enc_db_path.exists() {
-            anyhow::bail!("加密库不存在: {:?}", enc_db_path);
+        let rel_path = rel_key.replace(['\\', '/'], std::path::MAIN_SEPARATOR_STR);
+        let source_db_path = self.db_dir.join(&rel_path);
+        if !source_db_path.exists() {
+            anyhow::bail!("加密库不存在: {:?}", source_db_path);
         }
+
+        let enc_db_path = if self.snapshot_mode {
+            self.cache_dir.join("snapshot").join(&rel_path)
+        } else {
+            source_db_path.clone()
+        };
 
         // VFS 内部临时文件（SQLite 排序临时表等）落盘目录：复用 cache_dir 下的
         // 子目录，与 full_decrypt 产物（cache_dir 根下的 <md5>.db）分开存放。
         let tmp_dir = self.cache_dir.join("vfs-tmp");
         Ok(ConnParams {
+            source_db_path,
             enc_db_path,
+            snapshot_mode: self.snapshot_mode,
+            snapshot_tracker: Arc::clone(&self.snapshot_tracker),
             key,
             tmp_dir,
             tag: rel_key.to_string(),
@@ -901,26 +945,158 @@ fn write_route_cache_file(path: &Path, file: &RouteCacheFile) -> std::io::Result
 /// 调用。
 #[derive(Debug, Clone)]
 pub struct ConnParams {
+    source_db_path: PathBuf,
     enc_db_path: PathBuf,
+    snapshot_mode: bool,
+    snapshot_tracker: Arc<std::sync::Mutex<HashMap<String, SourceSnapshot>>>,
     key: [u8; 32],
     tmp_dir: PathBuf,
     tag: String,
 }
 
 impl ConnParams {
-    /// 建立到加密库的只读连接（阻塞调用：VFS 注册 + 扫 WAL 帧头 +
+    /// 当启用 `snapshot_mode` 时，把微信原始 `.db` 与 `.db-wal` 按需同步为独立副本
+    /// （macOS APFS 走 `clonefile` 毫秒级写时复制，其它平台或跨卷自动退化为临时文件拷贝+原子替换）。
+    fn ensure_snapshot_ready(&self) -> Result<()> {
+        if !self.snapshot_mode {
+            return Ok(());
+        }
+        let src_wal = wal_path_for(&self.source_db_path);
+        let dst_wal = wal_path_for(&self.enc_db_path);
+        let current = SourceSnapshot::capture(&self.source_db_path, &src_wal);
+        let now = now_nanos();
+
+        let skip = {
+            let guard = self
+                .snapshot_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            matches!(
+                guard.get(&self.tag),
+                Some(prev) if *prev == current && current.trusted_as_of(now) && self.enc_db_path.exists()
+            )
+        };
+        if skip {
+            return Ok(());
+        }
+
+        if let Some(parent) = self.enc_db_path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("创建副本快照目录失败: {:?}", parent))?;
+        }
+
+        clone_or_copy_atomic(&self.source_db_path, &self.enc_db_path).with_context(|| {
+            format!(
+                "创建数据库副本快照失败: {:?} -> {:?}",
+                self.source_db_path, self.enc_db_path
+            )
+        })?;
+
+        if src_wal.exists() {
+            match clone_or_copy_atomic(&src_wal, &dst_wal) {
+                Ok(()) => {}
+                // 拷贝瞬间 WeChat 恰好 checkpoint 清掉了 `-wal`，同步删掉旧副本 `-wal` 即可
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let _ = std::fs::remove_file(&dst_wal);
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("创建 WAL 副本快照失败: {:?} -> {:?}", src_wal, dst_wal)
+                    });
+                }
+            }
+        } else if dst_wal.exists() {
+            let _ = std::fs::remove_file(&dst_wal);
+        }
+
+        let mut guard = self
+            .snapshot_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(self.tag.clone(), current);
+        Ok(())
+    }
+
+    /// 建立到加密库的只读连接（阻塞调用：必要时同步副本快照 + VFS 注册 + 扫 WAL 帧头 +
     /// `Connection::open_with_flags_and_vfs`）。只应在 `spawn_blocking`
     /// 内部调用，返回的 `Connection` 也应该在同一个闭包内使用、销毁。
     pub fn open(&self) -> Result<rusqlite::Connection> {
+        self.ensure_snapshot_ready()?;
         vfs::open_conn(&self.enc_db_path, self.key, &self.tmp_dir, &self.tag)
     }
 
-    /// 加密库的真实物理路径。VFS 下没有"解密产物路径"这个概念了，
-    /// 调用方（`query.rs` 的 debug_source 诊断字段）如果需要展示"数据来自哪个
-    /// 文件"，展示这个即可。
+    /// 加密库的读取路径（开启副本快照模式时指向 `{cache_dir}/snapshot/...` 副本）。
     pub fn enc_db_path(&self) -> &Path {
         &self.enc_db_path
     }
+}
+
+static SNAPSHOT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 把 `src` 克隆或拷贝到 `dst`（通过同目录临时文件 + 原子 `rename` 避免并发读到半截文件）。
+///
+/// macOS（APFS 同卷）优先使用 `clonefile`：毫秒级写时复制、零额外磁盘空间占用；
+/// 若跨卷或非 APFS 导致 `clonefile` 失败，自动退化为标准 `std::fs::copy`。
+fn clone_or_copy_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let seq = SNAPSHOT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("snapshot");
+    let tmp = dst.with_file_name(format!(".{}.tmp-{}-{}", file_name, std::process::id(), seq));
+
+    let cloned = try_apfs_clonefile(src, &tmp);
+    if !cloned {
+        let _ = std::fs::remove_file(&tmp);
+        if let Err(e) = std::fs::copy(src, &tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        #[cfg(windows)]
+        {
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) {
+                std::fs::copy(src, dst)?;
+                return Ok(());
+            }
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn try_apfs_clonefile(src: &Path, dst: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    extern "C" {
+        fn clonefile(
+            src: *const libc::c_char,
+            dst: *const libc::c_char,
+            flags: u32,
+        ) -> libc::c_int;
+    }
+
+    let Ok(c_src) = CString::new(src.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let Ok(c_dst) = CString::new(dst.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: 两个路径均为 NUL 结尾有效 C 字符串，flags=0 为标准 clonefile 语义。
+    unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) == 0 }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn try_apfs_clonefile(_src: &Path, _dst: &Path) -> bool {
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -4010,5 +4186,60 @@ mod concurrency_tests {
                 rel_key
             );
         }
+    }
+
+    #[tokio::test]
+    async fn snapshot_mode_reads_isolated_copy_and_refreshes_on_source_change() {
+        use super::test_support::{build_encrypted_fixture, key_fixture, key_to_hex};
+        let root = unique_tmpdir("snapshot-mode");
+        let db_dir = root.join("db_storage");
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(db_dir.join("message")).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let rel_key = "message/message_0.db";
+        let src_db = db_dir.join("message").join("message_0.db");
+        let key = key_fixture();
+        build_encrypted_fixture(&src_db, &key, "Msg_snap", &[(1, 1000)]);
+
+        let mut all_keys = HashMap::new();
+        all_keys.insert(rel_key.to_string(), key_to_hex(&key));
+        let mtime_file = cache_dir.join("_mtimes.json");
+        let cache =
+            DbCache::with_dirs_and_snapshot(db_dir.clone(), cache_dir.clone(), mtime_file, all_keys, true)
+                .await
+                .unwrap();
+
+        // 1. ConnParams 指向 cache_dir/snapshot/... 副本，而非原始 db_storage 路径
+        let hot = cache.hot_conn_handle(rel_key).unwrap();
+        assert!(
+            hot.enc_db_path().starts_with(cache_dir.join("snapshot")),
+            "snapshot_mode 应指向副本目录，实际为 {:?}",
+            hot.enc_db_path()
+        );
+        assert_ne!(hot.enc_db_path(), src_db.as_path());
+
+        let count1: i64 = hot
+            .with(|conn| {
+                let c: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM Msg_snap", [], |r| r.get(0))?;
+                Ok(c)
+            })
+            .unwrap();
+        assert_eq!(count1, 1);
+
+        // 2. 原库新增消息后，副本快照应自动刷新并读到最新数据
+        build_encrypted_fixture(&src_db, &key, "Msg_snap", &[(1, 1000), (2, 2000)]);
+        let hot2 = cache.hot_conn_handle(rel_key).unwrap();
+        let count2: i64 = hot2
+            .with(|conn| {
+                let c: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM Msg_snap", [], |r| r.get(0))?;
+                Ok(c)
+            })
+            .unwrap();
+        assert_eq!(count2, 2);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

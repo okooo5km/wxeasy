@@ -1,10 +1,8 @@
 //! CommonCrypto PBKDF2 capture and conversion to wxeasy's per-database AES keys.
 //! Based on pandorafuture/wx-cli (MIT), see doc/pandorafuture-MIT.txt.
 
-use super::KeyEntry;
-use crate::crypto::{PAGE_SZ, RESERVE_SZ, SALT_SZ};
-use hmac::{Hmac, Mac};
-use sha2::Sha512;
+use super::{KeyEntry, LiveCapture};
+use crate::crypto::{derive_verified_key, PAGE_SZ};
 use std::io::Read;
 use std::path::Path;
 
@@ -25,24 +23,11 @@ fn decode<const N: usize>(value: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
-fn derive_verified(password: &[u8; 32], page: &[u8]) -> Option<[u8; 32]> {
-    if page.len() != PAGE_SZ || page.starts_with(crate::crypto::SQLITE_HDR) {
-        return None;
-    }
-    let mut enc_key = [0; 32];
-    pbkdf2::pbkdf2_hmac::<Sha512>(password, &page[..SALT_SZ], 256_000, &mut enc_key);
-    let mac_salt: Vec<u8> = page[..SALT_SZ].iter().map(|v| v ^ 0x3a).collect();
-    let mut mac_key = [0; 32];
-    pbkdf2::pbkdf2_hmac::<Sha512>(&enc_key, &mac_salt, 2, &mut mac_key);
-    let end = PAGE_SZ - RESERVE_SZ + 16;
-    let mut mac = Hmac::<Sha512>::new_from_slice(&mac_key).ok()?;
-    mac.update(&page[SALT_SZ..end]);
-    mac.update(&1u32.to_le_bytes());
-    mac.verify_slice(&page[end..]).ok()?;
-    Some(enc_key)
-}
-
-fn verified_entries(db_dir: &Path, output: &str, existing: &[KeyEntry]) -> Vec<KeyEntry> {
+fn verified_entries(
+    db_dir: &Path,
+    output: &str,
+    existing: &[KeyEntry],
+) -> LiveCapture {
     let mut pages = Vec::new();
     for (salt, name) in super::collect_db_salts(db_dir) {
         let mut page = vec![0; PAGE_SZ];
@@ -54,6 +39,7 @@ fn verified_entries(db_dir: &Path, output: &str, existing: &[KeyEntry]) -> Vec<K
         }
     }
     let mut found = Vec::new();
+    let mut verified_passwords = Vec::new();
     let mut passwords = std::collections::HashSet::new();
     for line in output
         .lines()
@@ -74,7 +60,12 @@ fn verified_entries(db_dir: &Path, output: &str, existing: &[KeyEntry]) -> Vec<K
             continue;
         }
         // An account password can cover multiple salts; verify every DB independently.
+        let mut matched_any = false;
         for (salt, name, page) in &pages {
+            let Some(enc_key) = derive_verified_key(&password, page) else {
+                continue;
+            };
+            matched_any = true;
             if existing
                 .iter()
                 .chain(found.iter())
@@ -82,16 +73,20 @@ fn verified_entries(db_dir: &Path, output: &str, existing: &[KeyEntry]) -> Vec<K
             {
                 continue;
             }
-            if let Some(enc_key) = derive_verified(&password, page) {
-                found.push(KeyEntry {
-                    db_name: name.clone(),
-                    salt: salt.clone(),
-                    enc_key: super::hex::encode(&enc_key),
-                });
-            }
+            found.push(KeyEntry {
+                db_name: name.clone(),
+                salt: salt.clone(),
+                enc_key: super::hex::encode(&enc_key),
+            });
+        }
+        if matched_any {
+            verified_passwords.push(super::hex::encode(&password));
         }
     }
-    found
+    LiveCapture {
+        entries: found,
+        master_passwords: verified_passwords,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -99,7 +94,7 @@ pub fn run_capture(
     db_dir: &Path,
     mode: super::LiveMode,
     existing: &[KeyEntry],
-) -> anyhow::Result<Vec<KeyEntry>> {
+) -> anyhow::Result<LiveCapture> {
     use anyhow::{bail, Context};
     use std::os::unix::fs::DirBuilderExt;
     use std::process::{Command, Stdio};
@@ -179,25 +174,28 @@ pub fn run_capture(
         std::thread::sleep(Duration::from_millis(100));
     }
     let output = reader.join().unwrap_or_default();
-    let entries = verified_entries(db_dir, &output, existing);
+    let captured = verified_entries(db_dir, &output, existing);
     if timed_out || output.contains("WXEASY_ERROR") {
         eprintln!("LLDB 未正常完成；已保留通过校验的结果。请检查微信状态、SIP 与开发者工具权限。");
     }
-    if entries.is_empty() {
+    if captured.entries.is_empty() && captured.master_passwords.is_empty() {
         bail!("未捕获可验证的密钥。检查 LLDB 调试权限，或用 `wxeasy init --relaunch` 在登录时抓取；不会自动修改 SIP 或签名");
     }
-    Ok(entries)
+    Ok(captured)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hmac::{Hmac, Mac};
+    use sha2::Sha512;
+
     #[test]
     fn rejects_malformed_candidates() {
         assert!(decode::<32>(&"é".repeat(32)).is_none());
         assert!(decode::<32>(&"g".repeat(64)).is_none());
         assert!(decode::<32>("00").is_none());
-        assert!(derive_verified(&[0; 32], &[0; 16]).is_none());
+        assert!(derive_verified_key(&[0; 32], &[0; 16]).is_none());
     }
 
     #[test]
@@ -221,7 +219,7 @@ mod tests {
         mac.update(&page[16..end]);
         mac.update(&1u32.to_le_bytes());
         page[end..].copy_from_slice(&mac.finalize().into_bytes());
-        assert_eq!(derive_verified(&password, &page), Some(key));
+        assert_eq!(derive_verified_key(&password, &page), Some(key));
         assert_ne!(password, key);
         // A call for an already-covered DB must still be usable to fill another
         // DB in the same account; unknown salts and duplicate records are ignored.
@@ -244,17 +242,19 @@ mod tests {
             &format!("WXEASY_KEY invalid\n{record}{record}"),
             &existing,
         );
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].db_name, "b.db");
-        assert_eq!(found[0].enc_key, existing[0].enc_key);
-        assert!(verified_entries(
+        assert_eq!(found.entries.len(), 1);
+        assert_eq!(found.entries[0].db_name, "b.db");
+        assert_eq!(found.entries[0].enc_key, existing[0].enc_key);
+        assert_eq!(found.master_passwords, vec!["42".repeat(32)]);
+        let miss = verified_entries(
             &dir,
             &record.replace(&"aa".repeat(16), &"bb".repeat(16)),
-            &[]
-        )
-        .is_empty());
+            &[],
+        );
+        assert!(miss.entries.is_empty());
+        assert!(miss.master_passwords.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
         page[100] ^= 1;
-        assert!(derive_verified(&password, &page).is_none());
+        assert!(derive_verified_key(&password, &page).is_none());
     }
 }

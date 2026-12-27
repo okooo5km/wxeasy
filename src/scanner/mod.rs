@@ -52,6 +52,15 @@ pub enum LiveMode {
     Relaunch,
 }
 
+/// live-hook 抓取结果：除逐库 `enc_key` 外，若平台抓到账号级 32 字节 PBKDF2 主口令
+/// （如 macOS `CCKeyDerivationPBKDF`），一并返回以便持久化，后续微信新建消息分片
+/// （如 `message_3.db`）可直接离线派生，无需再次接触微信进程。
+#[derive(Debug, Clone, Default)]
+pub struct LiveCapture {
+    pub entries: Vec<KeyEntry>,
+    pub master_passwords: Vec<String>,
+}
+
 /// 用调试器 + 硬件断点在开库瞬间截获 raw key（微信 4.1.10+，仅 Windows）。
 ///
 /// - `mode`：附加已运行微信（增量）或带起微信（全量）。
@@ -63,17 +72,21 @@ pub fn capture_keys_live(
     db_dir: &Path,
     mode: LiveMode,
     existing: &[KeyEntry],
-) -> Result<Vec<KeyEntry>> {
-    windows_live::run_capture(db_dir, mode, existing)
+) -> Result<LiveCapture> {
+    let entries = windows_live::run_capture(db_dir, mode, existing)?;
+    Ok(LiveCapture {
+        entries,
+        master_passwords: Vec::new(),
+    })
 }
 
-/// macOS：通过 LLDB 捕获 PBKDF2 输入并转换为逐库 AES 密钥。
+/// macOS：通过 LLDB 捕获 PBKDF2 输入并转换为逐库 AES 密钥，同时保留已验证的账号级主口令。
 #[cfg(target_os = "macos")]
 pub fn capture_keys_live(
     db_dir: &Path,
     mode: LiveMode,
     existing: &[KeyEntry],
-) -> Result<Vec<KeyEntry>> {
+) -> Result<LiveCapture> {
     macos_live::run_capture(db_dir, mode, existing)
 }
 
@@ -82,7 +95,7 @@ pub fn capture_keys_live(
     _db_dir: &Path,
     _mode: LiveMode,
     _existing: &[KeyEntry],
-) -> Result<Vec<KeyEntry>> {
+) -> Result<LiveCapture> {
     anyhow::bail!("live-hook 提钥当前仅支持 Windows 和 macOS Apple Silicon")
 }
 

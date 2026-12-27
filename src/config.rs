@@ -9,6 +9,15 @@ pub struct Config {
     pub decrypted_dir: PathBuf,
     #[serde(default)]
     pub wechat_process: String,
+    /// 副本快照只读模式：查询前先把加密 `.db` / `.db-wal` 克隆到 `~/.wxeasy/cache/snapshot/`，
+    /// VFS 只打开副本，不长期持有微信原始库句柄。macOS 上走 APFS `clonefile`（零额外磁盘开销），
+    /// 因此 macOS 默认开启；Windows / Linux 默认关闭（可在 `config.json` 中显式配置 `"snapshot_mode": true`）。
+    #[serde(default = "default_snapshot_mode")]
+    pub snapshot_mode: bool,
+}
+
+pub fn default_snapshot_mode() -> bool {
+    cfg!(target_os = "macos")
 }
 
 /// 从当前工作目录 / <exe_dir> / $HOME/.wxeasy 加载配置
@@ -59,11 +68,17 @@ pub fn load_config() -> Result<Config> {
         .unwrap_or(default_wechat_process())
         .to_string();
 
+    let snapshot_mode = raw
+        .get("snapshot_mode")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(default_snapshot_mode);
+
     Ok(Config {
         db_dir,
         keys_file,
         decrypted_dir,
         wechat_process,
+        snapshot_mode,
     })
 }
 

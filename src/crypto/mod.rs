@@ -4,6 +4,8 @@ use aes::Aes256;
 use anyhow::{bail, Result};
 use cbc::cipher::{BlockDecryptMut, KeyIvInit};
 use cbc::Decryptor;
+use hmac::{Hmac, Mac};
+use sha2::Sha512;
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -135,6 +137,59 @@ pub(crate) fn encrypt_page(
 /// 用于快速判断 32 字节 raw key 是否正确（比仅看是否写出 `SQLite format 3` 更强，
 /// 因为 `decrypt_page` 会强制写入文件头魔数）。
 pub const SQLITE_PAGE1_META_PREFIX: &[u8] = &[0x10, 0x00, 0x02, 0x02, 0x50, 0x40, 0x20, 0x20];
+
+/// SQLCipher 4 PBKDF2 迭代轮数（WeChat 4.x 固定值）。
+pub const PBKDF2_ROUNDS: u32 = 256_000;
+
+/// 把 64 字符十六进制字符串解码为 32 字节数组（用于 enc_key / master_password）。
+pub fn decode_hex_32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// 字节切片编码为小写十六进制字符串。
+pub fn encode_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// 用账号级 32 字节 PBKDF2 主口令与数据库第 1 页（4096 字节）派生并校验该库专属 AES 密钥。
+///
+/// 流程：
+/// 1. `enc_key = PBKDF2-HMAC-SHA512(password, page1[0..16], 256000)`；
+/// 2. `mac_key = PBKDF2-HMAC-SHA512(enc_key, salt ^ 0x3a, 2)`；
+/// 3. 用 `HMAC-SHA512(mac_key, page1[16..PAGE_SZ-64] || 1u32_le)` 校验页尾 64 字节签名。
+///
+/// 仅在 HMAC 严格通过时返回 `Some(enc_key)`；明文 SQLite、损坏页或口令不匹配均返回 `None`。
+pub fn derive_verified_key(password: &[u8; 32], page1: &[u8]) -> Option<[u8; 32]> {
+    if page1.len() != PAGE_SZ || page1.starts_with(SQLITE_HDR) {
+        return None;
+    }
+    let mut enc_key = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<Sha512>(password, &page1[..SALT_SZ], PBKDF2_ROUNDS, &mut enc_key);
+    let mac_salt: Vec<u8> = page1[..SALT_SZ].iter().map(|v| v ^ 0x3a).collect();
+    let mut mac_key = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<Sha512>(&enc_key, &mac_salt, 2, &mut mac_key);
+    let end = PAGE_SZ - RESERVE_SZ + 16;
+    let mut mac = Hmac::<Sha512>::new_from_slice(&mac_key).ok()?;
+    mac.update(&page1[SALT_SZ..end]);
+    mac.update(&1u32.to_le_bytes());
+    mac.verify_slice(&page1[end..]).ok()?;
+    Some(enc_key)
+}
+
+/// 读取加密数据库文件第 1 页，并用账号级 32 字节主口令离线派生且 HMAC 校验其 `enc_key`。
+pub fn derive_verified_key_for_db(db_path: &Path, password: &[u8; 32]) -> Option<[u8; 32]> {
+    let mut page = vec![0u8; PAGE_SZ];
+    let mut f = std::fs::File::open(db_path).ok()?;
+    f.read_exact(&mut page).ok()?;
+    derive_verified_key(password, &page)
+}
 
 /// 用 page1 元数据魔数验证 raw key 是否能解开指定加密库。
 pub fn verify_enc_key_for_db(db_path: &Path, enc_key: &[u8; 32]) -> bool {

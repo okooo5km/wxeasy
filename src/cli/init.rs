@@ -49,7 +49,9 @@ pub fn cmd_init(force: bool, live: bool, relaunch: bool) -> Result<()> {
     // Step 2: 获取密钥。自动判断处理方式——
     //   · 先读微信版本：≤4.1.9 走 wx-cli 同源稳态扫描；≥4.1.10 先复用密钥，不自动 live-hook。
     //   · --live：附加已登录微信实时抓（增量）；--relaunch：带起微信一次抓齐（全量）。
-    let entries = acquire_keys(&db_dir, &config_path, live, relaunch)?;
+    let acquired = acquire_keys(&db_dir, &config_path, live, relaunch)?;
+    let entries = acquired.entries;
+    let master_passwords = acquired.master_passwords;
 
     // === 权限边界 ===
     // 扫描完成后立即 drop 到调用用户身份，后续文件写入都是用户属主。
@@ -64,10 +66,16 @@ pub fn cmd_init(force: bool, live: bool, relaunch: bool) -> Result<()> {
             .with_context(|| format!("创建目录失败: {}", parent.display()))?;
     }
 
-    // Step 3: 保存 all_keys.json
+    // Step 3: 保存 all_keys.json（若抓到或已有账号级主口令，一并保存供新分片离线派生）
     let keys_file_path = keys_file_path_of(&config_path);
-    persist_keys(&keys_file_path, &entries)?;
+    persist_keys(&keys_file_path, &entries, &master_passwords)?;
     println!("成功准备 {} 个数据库密钥", entries.len());
+    if !master_passwords.is_empty() {
+        println!(
+            "已保存 {} 个账号级主口令（后续新分片如 message_N.db 可离线自动派生，无需再碰微信）",
+            master_passwords.len()
+        );
+    }
     println!("密钥已保存: {}", keys_file_path.display());
 
     // Step 4: 保存 config.json
@@ -204,18 +212,23 @@ fn drop_privileges_if_sudo() -> Result<()> {
     Ok(())
 }
 
+struct AcquiredKeys {
+    entries: Vec<scanner::KeyEntry>,
+    master_passwords: Vec<String>,
+}
+
 /// 获取密钥的决策入口：先读微信版本，再决定走哪条提钥路径。
 ///
 /// - 显式 `--live` / `--relaunch`：直接走 live-hook（增量 / 全量），失败上抛。
 /// - ≤4.1.9：wx-cli 同源的原始稳态扫描 + 历史复用。不自动 live-hook。
-/// - ≥4.1.10：先校验复用 `all_keys.json`。缺钥时提示显式 `--live`，不自动切换。
+/// - ≥4.1.10：先校验复用 `all_keys.json`（含离线主口令派生）。缺钥时提示显式 `--live`，不自动切换。
 /// - 版本未知：先尝试原始扫描再复用，仍然不自动 live-hook。
 fn acquire_keys(
     db_dir: &Path,
     config_path: &Path,
     live: bool,
     relaunch: bool,
-) -> Result<Vec<scanner::KeyEntry>> {
+) -> Result<AcquiredKeys> {
     let expected = scanner::collect_db_salts(db_dir).len();
     let version = scanner::detect_wechat_version();
     match version {
@@ -262,6 +275,8 @@ fn acquire_keys(
         });
     }
 
+    let mut master_passwords = load_saved_master_passwords(config_path);
+
     // 历史 all_keys.json 校验复用补缺
     if entries.len() < expected {
         println!(
@@ -281,6 +296,19 @@ fn acquire_keys(
         }
     }
 
+    // 若仍缺钥且本地存有账号级主口令，离线 PBKDF2 派生缺失库（零接触微信进程）
+    if entries.len() < expected && !master_passwords.is_empty() {
+        let derived = derive_missing_from_master_passwords(db_dir, &master_passwords, &mut entries);
+        if derived > 0 {
+            println!(
+                "已用账号级主口令离线派生 {} 个新分片密钥，当前可用: {}/{}",
+                derived,
+                entries.len(),
+                expected
+            );
+        }
+    }
+
     if entries.len() < expected {
         print_incomplete_guidance(version, entries.len(), expected);
     }
@@ -289,7 +317,11 @@ fn acquire_keys(
         anyhow::bail!("{}", empty_keys_hint(version, config_path));
     }
 
-    Ok(entries)
+    dedup_strings(&mut master_passwords);
+    Ok(AcquiredKeys {
+        entries,
+        master_passwords,
+    })
 }
 
 fn print_incomplete_guidance(version: Option<scanner::WeChatVersion>, got: usize, expected: usize) {
@@ -354,9 +386,10 @@ fn live_flow(
     config_path: &Path,
     mode: scanner::LiveMode,
     expected: usize,
-) -> Result<Vec<scanner::KeyEntry>> {
+) -> Result<AcquiredKeys> {
     // 历史复用垫底：让 live 只针对真正缺失的库
     let mut entries = reuse_verified_keys(db_dir, config_path, &[]);
+    let mut master_passwords = load_saved_master_passwords(config_path);
     if !entries.is_empty() {
         println!(
             "历史密钥校验复用 {}/{} 个，实时抓取只针对缺失的库。",
@@ -364,16 +397,33 @@ fn live_flow(
             expected
         );
     }
+    if entries.len() < expected && !master_passwords.is_empty() {
+        let derived = derive_missing_from_master_passwords(db_dir, &master_passwords, &mut entries);
+        if derived > 0 {
+            println!(
+                "已用账号级主口令离线派生 {} 个新分片密钥，当前可用: {}/{}",
+                derived,
+                entries.len(),
+                expected
+            );
+        }
+    }
     if entries.len() >= expected {
-        println!("历史密钥已覆盖全部库，无需实时抓取。");
-        return Ok(entries);
+        println!("历史密钥（含主口令离线派生）已覆盖全部库，无需实时抓取。");
+        dedup_strings(&mut master_passwords);
+        return Ok(AcquiredKeys {
+            entries,
+            master_passwords,
+        });
     }
 
     // 保命：抓取前先把已复用的落盘，避免实时抓取被 Ctrl-C 中断时丢失
-    let _ = persist_keys(&keys_file_path_of(config_path), &entries);
+    let _ = persist_keys(&keys_file_path_of(config_path), &entries, &master_passwords);
 
     let live_found = scanner::capture_keys_live(db_dir, mode, &entries)?;
-    merge_entries(&mut entries, live_found.into_iter());
+    merge_entries(&mut entries, live_found.entries.into_iter());
+    master_passwords.extend(live_found.master_passwords);
+    dedup_strings(&mut master_passwords);
 
     // 抓取后再复用补缺（幂等兜底）
     if entries.len() < expected {
@@ -382,7 +432,10 @@ fn live_flow(
             entries = reused;
         }
     }
-    Ok(entries)
+    Ok(AcquiredKeys {
+        entries,
+        master_passwords,
+    })
 }
 
 /// 把新抓到的密钥并入 base（按 db_name 去重，已有的不覆盖）。
@@ -407,18 +460,115 @@ fn keys_file_path_of(config_path: &Path) -> PathBuf {
         .join("all_keys.json")
 }
 
-/// 把密钥写入 all_keys.json（`{db_name: {enc_key}}`）。
-fn persist_keys(keys_file_path: &Path, entries: &[scanner::KeyEntry]) -> Result<()> {
+/// 把密钥写入 all_keys.json（`{db_name: {enc_key}, "_master_passwords": [...]}`）。
+///
+/// `_master_passwords` 以 `_` 开头，旧版 `extract_keys` 会自动跳过，保持前后向兼容。
+fn persist_keys(
+    keys_file_path: &Path,
+    entries: &[scanner::KeyEntry],
+    master_passwords: &[String],
+) -> Result<()> {
     let mut keys_json = serde_json::Map::new();
     for entry in entries {
         keys_json.insert(entry.db_name.clone(), json!({ "enc_key": entry.enc_key }));
+    }
+    if !master_passwords.is_empty() {
+        keys_json.insert("_master_passwords".into(), json!(master_passwords));
     }
     if let Some(parent) = keys_file_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     std::fs::write(keys_file_path, serde_json::to_string_pretty(&keys_json)?)
         .context("写入 all_keys.json 失败")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(keys_file_path, std::fs::Permissions::from_mode(0o600));
+    }
     Ok(())
+}
+
+/// 收集候选 all_keys.json 文件路径（复用和读取主口令共用同一顺序）。
+fn key_file_candidates(config_path: &Path) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = config_path.parent() {
+        candidates.push(parent.join("all_keys.json"));
+    }
+    candidates.push(config::cli_dir().join("all_keys.json"));
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".wx-cli").join("all_keys.json"));
+        candidates.push(home.join(".wxeasy").join("all_keys.json"));
+    }
+    candidates
+}
+
+/// 从已有 all_keys.json 候选中读取已保存的账号级 32 字节主口令（hex，去重）。
+fn load_saved_master_passwords(config_path: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for path in key_file_candidates(config_path) {
+        if !path.exists() {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        if let Some(arr) = v.get("_master_passwords").and_then(|x| x.as_array()) {
+            for item in arr {
+                if let Some(hex) = item.as_str() {
+                    if crate::crypto::decode_hex_32(hex).is_some() {
+                        out.push(hex.to_lowercase());
+                    }
+                }
+            }
+        }
+    }
+    dedup_strings(&mut out);
+    out
+}
+
+fn dedup_strings(items: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    items.retain(|x| seen.insert(x.clone()));
+}
+
+/// 用已保存的账号级 32 字节主口令离线派生所有缺失数据库的 `enc_key`（经 page1 HMAC 强校验）。
+fn derive_missing_from_master_passwords(
+    db_dir: &Path,
+    master_passwords: &[String],
+    entries: &mut Vec<scanner::KeyEntry>,
+) -> usize {
+    let parsed: Vec<[u8; 32]> = master_passwords
+        .iter()
+        .filter_map(|s| crate::crypto::decode_hex_32(s))
+        .collect();
+    if parsed.is_empty() {
+        return 0;
+    }
+    let mut existing_names: std::collections::HashSet<String> =
+        entries.iter().map(|e| e.db_name.clone()).collect();
+    let mut added = 0usize;
+    for (salt, db_name) in scanner::collect_db_salts(db_dir) {
+        if existing_names.contains(&db_name) {
+            continue;
+        }
+        let db_path = db_dir.join(db_name.replace('/', std::path::MAIN_SEPARATOR_STR));
+        for pw in &parsed {
+            if let Some(enc_key) = crate::crypto::derive_verified_key_for_db(&db_path, pw) {
+                existing_names.insert(db_name.clone());
+                entries.push(scanner::KeyEntry {
+                    db_name,
+                    enc_key: crate::crypto::encode_hex(&enc_key),
+                    salt,
+                });
+                added += 1;
+                break;
+            }
+        }
+    }
+    added
 }
 
 /// 从本机已有 all_keys.json 候选中复用仍能通过 page1 校验的密钥。
@@ -436,16 +586,7 @@ fn reuse_verified_keys(
         by_db.insert(e.db_name.clone(), e.clone());
     }
 
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(parent) = config_path.parent() {
-        candidates.push(parent.join("all_keys.json"));
-    }
-    candidates.push(config::cli_dir().join("all_keys.json"));
-    // 兼容改名前的 wx-cli 配置目录
-    if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join(".wx-cli").join("all_keys.json"));
-        candidates.push(home.join(".wxeasy").join("all_keys.json"));
-    }
+    let candidates = key_file_candidates(config_path);
 
     for path in candidates {
         if !path.exists() {
