@@ -19,7 +19,8 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
 
-use super::{collect_db_salts, KeyEntry};
+use super::{codec_ctx, collect_db_salts, KeyEntry};
+use std::collections::HashSet;
 
 const HEX_PATTERN_LEN: usize = 96;
 const CHUNK_SIZE: usize = 2 * 1024 * 1024;
@@ -76,6 +77,7 @@ pub fn scan_keys(db_dir: &Path) -> Result<Vec<KeyEntry>> {
     if db_salts.is_empty() {
         anyhow::bail!("数据目录下没有加密 .db：{}", db_dir.display());
     }
+    let target_salts = codec_ctx::parse_target_salts(&db_salts);
 
     // salt -> db_name（同一 salt 理论上只对应一个库）
     let mut salt_to_db: std::collections::HashMap<String, String> =
@@ -125,7 +127,7 @@ pub fn scan_keys(db_dir: &Path) -> Result<Vec<KeyEntry>> {
             };
 
             eprintln!("扫描进程内存 PID {} ...", pid);
-            let raw_keys = match scan_memory(process) {
+            let raw_keys = match scan_memory(process, &target_salts) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("PID {} 扫描失败: {}", pid, e);
@@ -147,22 +149,31 @@ pub fn scan_keys(db_dir: &Path) -> Result<Vec<KeyEntry>> {
                 if matched.len() >= db_salts.len() {
                     break;
                 }
-                // 1) salt 直接命中（古典路径）
+                let Ok(key_bytes) = hex_to_32(&key_hex) else {
+                    continue;
+                };
+                // 1) salt 直接命中（古典路径 & codec_ctx XOR 还原路径），统一做 page1 校验去伪
                 if !salt_hex.is_empty() {
                     if let Some(db_name) = salt_to_db.get(&salt_hex) {
-                        matched.entry(db_name.clone()).or_insert(KeyEntry {
-                            db_name: db_name.clone(),
-                            enc_key: key_hex.clone(),
-                            salt: salt_hex.clone(),
-                        });
+                        if !matched.contains_key(db_name) {
+                            let db_path =
+                                db_dir.join(db_name.replace('/', std::path::MAIN_SEPARATOR_STR));
+                            if crate::crypto::verify_enc_key_for_db(&db_path, &key_bytes) {
+                                matched.insert(
+                                    db_name.clone(),
+                                    KeyEntry {
+                                        db_name: db_name.clone(),
+                                        enc_key: key_hex.clone(),
+                                        salt: salt_hex.clone(),
+                                    },
+                                );
+                            }
+                        }
                         continue;
                     }
                 }
 
                 // 2) 4.1.10+ ：无可靠 salt 时，用 page1 强校验对未匹配库试钥
-                let Ok(key_bytes) = hex_to_32(&key_hex) else {
-                    continue;
-                };
                 for (db_name, db_path) in &db_paths {
                     if matched.contains_key(db_name) {
                         continue;
@@ -224,7 +235,34 @@ fn hex_to_32(s: &str) -> Result<[u8; 32]> {
     Ok(out)
 }
 
-fn scan_memory(process: HANDLE) -> Result<Vec<(String, String)>> {
+fn read_process_memory(process: HANDLE, addr: u64, size: usize) -> Option<Vec<u8>> {
+    if size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    let mut bytes_read: usize = 0;
+    // SAFETY: ReadProcessMemory 只读读取目标进程内存
+    let ok = unsafe {
+        ReadProcessMemory(
+            process,
+            addr as usize as *const _,
+            buf.as_mut_ptr() as *mut _,
+            size,
+            Some(&mut bytes_read),
+        )
+        .is_ok()
+    };
+    if ok && bytes_read >= size {
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+fn scan_memory(
+    process: HANDLE,
+    target_salts: &HashSet<[u8; 16]>,
+) -> Result<Vec<(String, String)>> {
     let mut results: Vec<(String, String)> = Vec::new();
     let mut addr: usize = 0;
 
@@ -249,7 +287,7 @@ fn scan_memory(process: HANDLE) -> Result<Vec<(String, String)>> {
         // 只扫描已提交的可读可写页面。Windows 的保护位可能带 modifier bits，
         // 也可能是 WRITECOPY / EXECUTE_READWRITE 这种同样可读可写的保护类型。
         if mbi.State == MEM_COMMIT && is_writable_readable_page(mbi.Protect.0) {
-            scan_region(process, base, region_size, &mut results);
+            scan_region(process, base, region_size, target_salts, &mut results);
         }
 
         addr = base.saturating_add(region_size);
@@ -272,8 +310,14 @@ fn is_writable_readable_page(protect: u32) -> bool {
     )
 }
 
-fn scan_region(process: HANDLE, base: usize, size: usize, results: &mut Vec<(String, String)>) {
-    let overlap = HEX_PATTERN_LEN + 3;
+fn scan_region(
+    process: HANDLE,
+    base: usize,
+    size: usize,
+    target_salts: &HashSet<[u8; 16]>,
+    results: &mut Vec<(String, String)>,
+) {
+    let overlap = codec_ctx::SCAN_OVERLAP_BYTES;
     let mut offset = 0usize;
 
     loop {
@@ -300,6 +344,8 @@ fn scan_region(process: HANDLE, base: usize, size: usize, results: &mut Vec<(Str
         if ok && bytes_read > 0 {
             buf.truncate(bytes_read);
             search_pattern(&buf, results);
+            let mut reader = |ptr: u64, len: usize| read_process_memory(process, ptr, len);
+            codec_ctx::scan_buffer_for_codec_ctx(&buf, target_salts, &mut reader, results);
         }
 
         if chunk_size > overlap {

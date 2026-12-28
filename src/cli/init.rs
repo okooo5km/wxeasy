@@ -264,8 +264,11 @@ fn acquire_keys(
         return live_flow(db_dir, config_path, mode, expected);
     }
 
-    // 已确认的 4.1.10+ 跳过原始扫描：特征串不在内存里，macOS 还可能逼出 ad-hoc 重签。
-    let try_classic = version.map(|v| v.uses_classic_scan()).unwrap_or(true);
+    // 已确认的 macOS 4.1.10+ 跳过自动扫描（官方签名 + SIP 会挡 task_for_pid，避免逼出重签）；
+    // Windows / Linux 的只读内存扫描已支持 4.1.10+/4.2.x codec_ctx XOR 还原，但仍优先复用旧密钥与离线主口令，
+    // 只有仍缺钥时才发起只读扫描（免调试器、免硬件断点）。
+    let is_high_version = version.map(|v| !v.uses_classic_scan()).unwrap_or(false);
+    let try_classic = !is_high_version;
     let mut entries = Vec::new();
     if try_classic {
         println!("扫描加密密钥（需要管理员/root 权限）...");
@@ -284,7 +287,7 @@ fn acquire_keys(
             if try_classic {
                 "内存扫描命中"
             } else {
-                "高版本跳过内存扫描，当前密钥"
+                "高版本优先复用本地密钥，当前密钥"
             },
             entries.len(),
             expected
@@ -306,6 +309,26 @@ fn acquire_keys(
                 entries.len(),
                 expected
             );
+        }
+    }
+
+    // Windows / Linux 高版本若仍缺钥：尝试纯只读 codec_ctx 内存扫描补缺（无需调试器/硬件断点）
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    if is_high_version && entries.len() < expected {
+        println!(
+            "仍缺 {}/{} 个密钥，尝试只读 codec_ctx 内存扫描补缺（不附加调试器）...",
+            expected - entries.len(),
+            expected
+        );
+        match scanner::scan_keys(db_dir) {
+            Ok(scanned) => {
+                let before = entries.len();
+                merge_entries(&mut entries, scanned.into_iter());
+                if entries.len() > before {
+                    println!("只读内存扫描补齐 {} 个密钥，当前可用: {}/{}", entries.len() - before, entries.len(), expected);
+                }
+            }
+            Err(e) => eprintln!("只读内存扫描失败: {}", e),
         }
     }
 

@@ -12,7 +12,8 @@
 use anyhow::{bail, Context, Result};
 use std::path::Path;
 
-use super::{collect_db_salts, KeyEntry};
+use super::{codec_ctx, collect_db_salts, KeyEntry};
+use std::collections::HashSet;
 
 // Mach 相关常量
 const KERN_SUCCESS: i32 = 0;
@@ -134,17 +135,27 @@ pub fn scan_keys(db_dir: &Path) -> Result<Vec<KeyEntry>> {
     eprintln!("扫描数据库文件...");
     let db_salts = collect_db_salts(db_dir);
     eprintln!("找到 {} 个加密数据库", db_salts.len());
+    let target_salts = codec_ctx::parse_target_salts(&db_salts);
 
-    // 4. 扫描进程内存
+    // 4. 扫描进程内存（经典 x'...' 特征 + 4.1.10+/4.2.x codec_ctx XOR 掩码还原）
     eprintln!("扫描进程内存寻找密钥...");
-    let raw_keys = scan_memory(task)?;
+    let raw_keys = scan_memory(task, &target_salts)?;
     eprintln!("找到 {} 个候选密钥", raw_keys.len());
 
-    // 5. 将密钥与数据库 salt 匹配
+    // 5. 将密钥与数据库 salt 匹配并用 page1 校验去伪
     let mut entries = Vec::new();
+    let mut matched_dbs: HashSet<String> = HashSet::new();
     for (key_hex, salt_hex) in &raw_keys {
+        let Some(key_bytes) = crate::crypto::decode_hex_32(key_hex) else {
+            continue;
+        };
         for (db_salt, db_name) in &db_salts {
-            if salt_hex == db_salt {
+            if salt_hex != db_salt || matched_dbs.contains(db_name) {
+                continue;
+            }
+            let db_path = db_dir.join(db_name.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if crate::crypto::verify_enc_key_for_db(&db_path, &key_bytes) {
+                matched_dbs.insert(db_name.clone());
                 entries.push(KeyEntry {
                     db_name: db_name.clone(),
                     enc_key: key_hex.clone(),
@@ -155,12 +166,38 @@ pub fn scan_keys(db_dir: &Path) -> Result<Vec<KeyEntry>> {
         }
     }
 
-    eprintln!("匹配到 {}/{} 个密钥", entries.len(), raw_keys.len());
+    eprintln!("匹配到 {}/{} 个密钥", entries.len(), db_salts.len());
     Ok(entries)
 }
 
+fn read_task_memory(task: mach_port_t, addr: u64, size: usize) -> Option<Vec<u8>> {
+    if size == 0 {
+        return None;
+    }
+    let mut data: vm_offset_t = 0;
+    let mut dc: mach_msg_type_number_t = 0;
+    // SAFETY: mach_vm_read 读取目标进程内存，返回缓冲区由 mach_vm_deallocate 释放
+    let kr = unsafe { mach_vm_read(task, addr, size as u64, &mut data, &mut dc) };
+    if kr != KERN_SUCCESS || data == 0 || (dc as usize) < size {
+        if kr == KERN_SUCCESS && data != 0 {
+            unsafe {
+                mach_vm_deallocate(mach_task_self(), data as u64, dc as u64);
+            }
+        }
+        return None;
+    }
+    let out = unsafe { std::slice::from_raw_parts(data as *const u8, size).to_vec() };
+    unsafe {
+        mach_vm_deallocate(mach_task_self(), data as u64, dc as u64);
+    }
+    Some(out)
+}
+
 /// 扫描进程内存，返回 (key_hex, salt_hex) 列表
-fn scan_memory(task: mach_port_t) -> Result<Vec<(String, String)>> {
+fn scan_memory(
+    task: mach_port_t,
+    target_salts: &HashSet<[u8; 16]>,
+) -> Result<Vec<(String, String)>> {
     let mut results: Vec<(String, String)> = Vec::new();
     let mut addr: mach_vm_address_t = 0;
 
@@ -205,7 +242,7 @@ fn scan_memory(task: mach_port_t) -> Result<Vec<(String, String)>> {
 
         // 只扫描可读可写区域（密钥通常存在于堆内存）
         if (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE) {
-            scan_region(task, addr, size, &mut results);
+            scan_region(task, addr, size, target_salts, &mut results);
         }
 
         addr = addr.saturating_add(size);
@@ -219,6 +256,7 @@ fn scan_region(
     task: mach_port_t,
     addr: mach_vm_address_t,
     size: mach_vm_size_t,
+    target_salts: &HashSet<[u8; 16]>,
     results: &mut Vec<(String, String)>,
 ) {
     let end = addr + size;
@@ -240,6 +278,8 @@ fn scan_region(
             let buf: &[u8] = unsafe { std::slice::from_raw_parts(data as *const u8, dc as usize) };
 
             search_pattern(buf, results);
+            let mut reader = |ptr: u64, len: usize| read_task_memory(task, ptr, len);
+            codec_ctx::scan_buffer_for_codec_ctx(buf, target_salts, &mut reader, results);
 
             // SAFETY: 释放 mach_vm_read 分配的内核内存
             unsafe {
@@ -247,8 +287,8 @@ fn scan_region(
             }
         }
 
-        // 保留 (HEX_PATTERN_LEN + 3) 字节重叠以处理跨块边界的模式
-        let overlap = HEX_PATTERN_LEN + 3;
+        // 保留重叠以处理跨块边界的 keyspec 与 codec_ctx 结构
+        let overlap = codec_ctx::SCAN_OVERLAP_BYTES;
         if cs as usize > overlap {
             ca += cs - overlap as u64;
         } else {

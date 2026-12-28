@@ -2,6 +2,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+mod codec_ctx;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]

@@ -7,7 +7,8 @@ use anyhow::{Context, Result};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use super::{collect_db_salts, KeyEntry};
+use super::{codec_ctx, collect_db_salts, KeyEntry};
+use std::collections::HashSet;
 
 const HEX_PATTERN_LEN: usize = 96;
 const CHUNK_SIZE: usize = 2 * 1024 * 1024;
@@ -73,6 +74,7 @@ pub fn scan_keys(db_dir: &Path) -> Result<Vec<KeyEntry>> {
 
     let db_salts = collect_db_salts(db_dir);
     eprintln!("找到 {} 个加密数据库", db_salts.len());
+    let target_salts = codec_ctx::parse_target_salts(&db_salts);
 
     eprintln!("扫描进程内存...");
     let regions = parse_maps(pid)?;
@@ -84,14 +86,23 @@ pub fn scan_keys(db_dir: &Path) -> Result<Vec<KeyEntry>> {
 
     let mut raw_keys: Vec<(String, String)> = Vec::new();
     for (start, end) in &regions {
-        scan_region(&mut mem_file, *start, *end, &mut raw_keys);
+        scan_region(&mut mem_file, *start, *end, &target_salts, &mut raw_keys);
     }
     eprintln!("找到 {} 个候选密钥", raw_keys.len());
 
     let mut entries = Vec::new();
+    let mut matched_dbs: HashSet<String> = HashSet::new();
     for (key_hex, salt_hex) in &raw_keys {
+        let Some(key_bytes) = crate::crypto::decode_hex_32(key_hex) else {
+            continue;
+        };
         for (db_salt, db_name) in &db_salts {
-            if salt_hex == db_salt {
+            if salt_hex != db_salt || matched_dbs.contains(db_name) {
+                continue;
+            }
+            let db_path = db_dir.join(db_name.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if crate::crypto::verify_enc_key_for_db(&db_path, &key_bytes) {
+                matched_dbs.insert(db_name.clone());
                 entries.push(KeyEntry {
                     db_name: db_name.clone(),
                     enc_key: key_hex.clone(),
@@ -102,13 +113,29 @@ pub fn scan_keys(db_dir: &Path) -> Result<Vec<KeyEntry>> {
         }
     }
 
-    eprintln!("匹配到 {}/{} 个密钥", entries.len(), raw_keys.len());
+    eprintln!("匹配到 {}/{} 个密钥", entries.len(), db_salts.len());
     Ok(entries)
 }
 
-fn scan_region(mem: &mut std::fs::File, start: u64, end: u64, results: &mut Vec<(String, String)>) {
+fn read_proc_mem(mem: &mut std::fs::File, addr: u64, size: usize) -> Option<Vec<u8>> {
+    if size == 0 {
+        return None;
+    }
+    mem.seek(SeekFrom::Start(addr)).ok()?;
+    let mut buf = vec![0u8; size];
+    mem.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn scan_region(
+    mem: &mut std::fs::File,
+    start: u64,
+    end: u64,
+    target_salts: &HashSet<[u8; 16]>,
+    results: &mut Vec<(String, String)>,
+) {
     let total_len = (end - start) as usize;
-    let overlap = HEX_PATTERN_LEN + 3;
+    let overlap = codec_ctx::SCAN_OVERLAP_BYTES;
     let mut offset = 0usize;
 
     loop {
@@ -126,6 +153,8 @@ fn scan_region(mem: &mut std::fs::File, start: u64, end: u64, results: &mut Vec<
             Ok(n) if n > 0 => {
                 buf.truncate(n);
                 search_pattern(&buf, results);
+                let mut reader = |ptr: u64, len: usize| read_proc_mem(mem, ptr, len);
+                codec_ctx::scan_buffer_for_codec_ctx(&buf, target_salts, &mut reader, results);
             }
             _ => {}
         }
